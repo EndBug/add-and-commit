@@ -222,6 +222,8 @@ safeInfo(`Running in ${baseDir}`);
     const mayRetag =
       tagArgs.length > 0 && Boolean(pullOption) && pushAttempts > 1;
     let head = data.commit;
+    const tagName = tagArgs.find(arg => !arg.startsWith('-'));
+    const tagRef = mayRetag && tagName ? 'refs/tags/' + tagName : undefined;
     let retryTag: string | undefined;
     if (getInput('tag')) {
       safeInfo('> Tagging commit...');
@@ -233,14 +235,14 @@ safeInfo(`Running in ${baseDir}`);
 
       // Identify only the tag this invocation created or replaced at HEAD.
       // Keep tagging before the push so custom atomic branch/tag pushes work.
-      const previousTags = mayRetag ? await tagsAtCommit(head) : undefined;
+      const previousTag = tagRef && (await tagAtCommit(tagRef, head));
       try {
         log(null, await git.tag(tagArgs));
         setOutput('tagged', 'true');
-        if (previousTags)
-          retryTag = (await tagsAtCommit(head)).find(
-            tag => !previousTags.includes(tag),
-          );
+        if (tagRef) {
+          const tagged = await tagAtCommit(tagRef, head);
+          if (tagged !== previousTag) retryTag = tagged;
+        }
       } catch (err) {
         core.setFailed(err instanceof Error ? err : String(err));
       }
@@ -276,16 +278,16 @@ safeInfo(`Running in ${baseDir}`);
             head = (await git.revparse(['HEAD'])).trim();
             setOutput('commit_long_sha', head);
             setOutput('commit_sha', head.substring(0, 7));
-            if (retryTag && head !== previousHead) {
-              if (!(await tagsAtCommit(previousHead)).includes(retryTag))
+            if (tagRef && retryTag && head !== previousHead) {
+              if ((await tagAtCommit(tagRef, previousHead)) !== retryTag)
                 throw new Error('The local tag changed during the push retry.');
               // Reapply the original target, annotation and signing options.
               // An explicitly pinned target stays pinned.
-              await git.tag(['--force', ...tagArgs]);
-              const [ref] = retryTag.split(' ');
-              retryTag = (await tagsAtCommit(head)).find(tag =>
-                tag.startsWith(ref + ' '),
-              );
+              const args = [...tagArgs];
+              const end = args.indexOf('--');
+              args.splice(end < 0 ? args.length : end, 0, '--force');
+              await git.tag(args);
+              retryTag = await tagAtCommit(tagRef, head);
             }
           }
         }
@@ -424,14 +426,61 @@ async function logDryRunRemainingSteps() {
   } else safeInfo('> Would not push anything.');
 }
 
-async function tagsAtCommit(commit: string): Promise<string[]> {
+async function tagAtCommit(ref: string, commit: string) {
   const tags = await git.raw([
     'for-each-ref',
     '--points-at=' + commit,
     '--format=%(refname) %(objectname)',
-    'refs/tags/',
+    '--',
+    ref,
   ]);
-  return tags.trim().split('\n').filter(Boolean);
+  return tags
+    .trim()
+    .split('\n')
+    .find(line => line.startsWith(ref + ' '));
+}
+
+async function findRemoteBranch(destination: string) {
+  const full = destination.startsWith('refs/');
+  if (full && !destination.startsWith('refs/heads/')) throw explicitPullError();
+  const refs = (
+    await git.listRemote([
+      '--refs',
+      '--',
+      'origin',
+      destination,
+      ...(full ? [] : [destination + '/HEAD']),
+    ])
+  )
+    .trim()
+    .split('\n')
+    .map(line => line.split('\t')[1]);
+  if (full) return refs.includes(destination) ? destination : undefined;
+
+  // Git gives branches, tags and exact names priority over remote-tracking
+  // refs. ls-remote also returns suffix matches, which must be ignored.
+  const strong = [
+    destination,
+    'refs/' + destination,
+    'refs/heads/' + destination,
+    'refs/tags/' + destination,
+  ];
+  const matches = refs.filter(ref => strong.includes(ref));
+  if (matches.length === 1 && matches[0].startsWith('refs/heads/'))
+    return matches[0];
+  if (
+    matches.length ||
+    refs.includes('refs/remotes/' + destination) ||
+    refs.includes('refs/remotes/' + destination + '/HEAD')
+  )
+    throw explicitPullError();
+  return undefined;
+}
+
+function explicitPullError() {
+  return new Error(
+    'Set an explicit pull target for an ambiguous or non-branch push destination.',
+  );
 }
 
 async function pullFromRemote(
@@ -467,17 +516,8 @@ async function pullFromRemote(
         '--',
         localRef,
       ]);
-      const remoteRef = mappedRef.trim() || localRef;
-      if (!remoteRef.startsWith('refs/heads/'))
-        throw new Error(
-          'Set an explicit pull target for a non-branch push destination.',
-        );
-      const remoteBranch = await git.listRemote([
-        '--heads',
-        'origin',
-        remoteRef,
-      ]);
-      if (!remoteBranch.trim()) {
+      const remoteRef = await findRemoteBranch(mappedRef.trim() || localRef);
+      if (!remoteRef) {
         safeInfo(
           '> Skipping pull because the new branch is not on origin yet.',
         );
@@ -519,6 +559,14 @@ async function pushCommit(pushOption: true | string, mayRetag: boolean) {
     const options = ['--set-upstream'];
     if (mayRetag) options.push('--no-follow-tags');
     const branch = getInput('new_branch');
+    // Without an explicit source, configured push refspecs can publish tags
+    // even with --no-follow-tags. Reject all mapped updates together.
+    if (
+      mayRetag &&
+      !branch &&
+      (await git.getConfig('remote.origin.push')).value
+    )
+      options.push('--atomic');
     if (branch) {
       core.debug(`Running: git push ${options.join(' ')} origin -- ${branch}`);
       await git.raw(

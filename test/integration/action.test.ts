@@ -1,10 +1,10 @@
-import {execFileSync} from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
   commitAndPushToRemote,
   createFixture,
   type Fixture,
+  git,
   gitLog,
   gitRevParse,
   initNestedGitRepo,
@@ -355,14 +355,7 @@ describe('action integration', () => {
         expect(gitRevParse(f.remote, `refs/heads/${branch}`)).toBe(
           result.outputs.commit_long_sha,
         );
-        execFileSync('git', [
-          '--git-dir',
-          path.join(f.local, '.git'),
-          'merge-base',
-          '--is-ancestor',
-          remoteHead,
-          'HEAD',
-        ]);
+        git(['merge-base', '--is-ancestor', remoteHead, 'HEAD'], f.local);
         const files = listFilesAtHead(f.local);
         expect(files).toContain('from-remote.txt');
         expect(files).toContain('from-local.txt');
@@ -376,7 +369,7 @@ describe('action integration', () => {
         'remote change\n',
         'Remote change',
       );
-      execFileSync('git', ['-C', f.remote, 'branch', destination, remoteHead]);
+      git(['branch', destination, remoteHead], f.remote);
       writeFile(f.local, 'local.txt', 'local change\n');
       return remoteHead;
     }
@@ -387,23 +380,14 @@ describe('action integration', () => {
         const f = fixture!;
         const remoteHead = prepareDivergedBranch(f, 'topic');
         if (push === 'true') {
-          execFileSync('git', [
-            '-C',
-            f.local,
-            'config',
-            'push.followTags',
-            'true',
-          ]);
+          git(['config', 'push.followTags', 'true'], f.local);
         } else {
           // The explicit initial pull must see the original tip. Advance the
           // branch when the first atomic push arrives, as a competing job would.
-          execFileSync('git', [
-            '-C',
+          git(
+            ['update-ref', 'refs/heads/topic', gitRevParse(f.local, 'HEAD')],
             f.remote,
-            'update-ref',
-            'refs/heads/topic',
-            gitRevParse(f.local, 'HEAD'),
-          ]);
+          );
           rejectFirstPush(f, [
             '  unset GIT_QUARANTINE_PATH GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES',
             `  git update-ref refs/heads/topic ${remoteHead}`,
@@ -416,7 +400,7 @@ describe('action integration', () => {
             push === 'true' ? '--rebase' : '--rebase --autostash origin topic',
           push,
           push_attempts: '2',
-          tag: '-a release -m "release after retry"',
+          tag: '-a release --no-force -m "release after retry"',
         });
 
         expect(result.status).toBe(0);
@@ -425,17 +409,14 @@ describe('action integration', () => {
         expect(tip).toBe(result.outputs.commit_long_sha);
         expect(gitLog(f.remote, '%P', tip)).toBe(remoteHead);
         expect(gitRevParse(f.remote, 'refs/tags/release^{}')).toBe(tip);
-        const annotation = execFileSync(
-          'git',
+        const annotation = git(
           [
-            '-C',
-            f.remote,
             'for-each-ref',
             '--format=%(objecttype) %(subject)',
             'refs/tags/release',
           ],
-          {encoding: 'utf8'},
-        ).trim();
+          f.remote,
+        );
         expect(annotation).toBe('tag release after retry');
       },
     );
@@ -458,32 +439,140 @@ describe('action integration', () => {
       expect(gitLog(f.remote, '%P', 'refs/heads/topic')).toBe(remoteHead);
     });
 
-    it('rebases the retry onto the configured push destination on origin', () => {
+    it.each(['generated', 'refs/heads/generated'])(
+      'rebases onto the configured push destination %s',
+      destination => {
+        const f = fixture!;
+        const remoteHead = prepareDivergedBranch(f, 'generated');
+        const original = gitRevParse(f.local, 'HEAD');
+        git(['branch', 'topic', original], f.remote);
+        git(
+          ['config', 'remote.origin.push', 'refs/heads/topic:' + destination],
+          f.local,
+        );
+        const result = runAction(f, {
+          new_branch: 'topic',
+          fetch: 'false',
+          pull: '--rebase',
+          push: 'true',
+          push_attempts: '2',
+        });
+
+        expect(result.status).toBe(0);
+        expect(result.outputs.pushed).toBe('true');
+        const tip = gitRevParse(f.remote, 'refs/heads/generated');
+        expect(tip).toBe(result.outputs.commit_long_sha);
+        expect(gitLog(f.remote, '%P', tip)).toBe(remoteHead);
+        expect(gitRevParse(f.remote, 'refs/heads/topic')).toBe(original);
+      },
+    );
+
+    it('ignores a suffix match when the new branch is absent', () => {
       const f = fixture!;
-      const remoteHead = prepareDivergedBranch(f, 'generated');
       const original = gitRevParse(f.local, 'HEAD');
-      execFileSync('git', ['-C', f.remote, 'branch', 'topic', original]);
-      execFileSync('git', [
-        '-C',
-        f.local,
-        'config',
-        'remote.origin.push',
-        'refs/heads/topic:refs/heads/generated',
-      ]);
+      git(['branch', 'team/refs/heads/topic', original], f.remote);
+      rejectFirstPush(f);
+      writeFile(f.local, 'new.txt', 'new branch\n');
+      const result = runAction(f, {
+        new_branch: 'topic',
+        fetch: 'false',
+        pull: '--rebase',
+        push_attempts: '2',
+        push: 'true',
+      });
+      expect(result.status).toBe(0);
+      expect(gitRevParse(f.remote, 'refs/heads/topic')).toBe(
+        result.outputs.commit_long_sha,
+      );
+      expect(gitRevParse(f.remote, 'refs/heads/team/refs/heads/topic')).toBe(
+        original,
+      );
+    });
+
+    it('tracks its own tag when another tag sorts first', () => {
+      const f = fixture!;
+      prepareDivergedBranch(f, 'topic');
+      const hooks = path.join(f.local, '.git', 'hooks');
+      fs.writeFileSync(
+        path.join(hooks, 'reference-transaction'),
+        [
+          '#!/bin/sh',
+          'if [ "$1" = committed ] && grep -q " refs/tags/release$" && ! test -e .git/created-extra; then',
+          '  touch .git/created-extra && git tag aaa HEAD',
+          'fi',
+          '',
+        ].join('\n'),
+        {mode: 0o755},
+      );
+      fs.writeFileSync(
+        path.join(hooks, 'pre-push'),
+        ['#!/bin/sh', 'git update-ref -d refs/tags/aaa', ''].join('\n'),
+        {mode: 0o755},
+      );
       const result = runAction(f, {
         new_branch: 'topic',
         fetch: 'false',
         pull: '--rebase',
         push: 'true',
         push_attempts: '2',
+        tag: 'release',
       });
-
+      expect(fs.existsSync(path.join(f.local, '.git', 'created-extra'))).toBe(
+        true,
+      );
       expect(result.status).toBe(0);
-      expect(result.outputs.pushed).toBe('true');
-      const tip = gitRevParse(f.remote, 'refs/heads/generated');
-      expect(tip).toBe(result.outputs.commit_long_sha);
+      expect(gitRevParse(f.remote, 'refs/tags/release')).toBe(
+        gitRevParse(f.remote, 'refs/heads/topic'),
+      );
+    });
+
+    it('keeps explicitly mapped tags with their branch on a rejected push', () => {
+      const f = fixture!;
+      const original = gitRevParse(f.local, 'HEAD');
+      const remoteHead = commitAndPushToRemote(
+        f,
+        'remote.txt',
+        'remote\n',
+        'Remote change',
+      );
+      git(['update-ref', 'refs/heads/main', original], f.remote);
+      for (const ref of [
+        'refs/heads/main',
+        'refs/tags/release',
+        'refs/heads/other',
+      ]) {
+        git(
+          ['config', '--add', 'remote.origin.push', ref + ':' + ref],
+          f.local,
+        );
+      }
+      git(['branch', 'other', original], f.local);
+      fs.writeFileSync(
+        path.join(f.remote, 'hooks', 'update'),
+        [
+          '#!/bin/sh',
+          'if [ "$1" = refs/heads/main ] && ! test -e hooks/rejected-main; then',
+          '  touch hooks/rejected-main',
+          '  unset GIT_QUARANTINE_PATH GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES',
+          '  git update-ref refs/heads/main ' + remoteHead + ' && exit 1',
+          'fi',
+          '',
+        ].join('\n'),
+        {mode: 0o755},
+      );
+      writeFile(f.local, 'local.txt', 'local\n');
+      const result = runAction(f, {
+        fetch: 'false',
+        pull: '--rebase --autostash',
+        push: 'true',
+        push_attempts: '2',
+        tag: 'release',
+      });
+      expect(result.status).toBe(0);
+      const tip = gitRevParse(f.remote, 'refs/heads/main');
       expect(gitLog(f.remote, '%P', tip)).toBe(remoteHead);
-      expect(gitRevParse(f.remote, 'refs/heads/topic')).toBe(original);
+      expect(gitRevParse(f.remote, 'refs/tags/release')).toBe(tip);
+      expect(gitRevParse(f.remote, 'refs/heads/other')).toBe(original);
     });
 
     it('preserves explicit alternate pull and push destinations across a retry', () => {
@@ -497,28 +586,9 @@ describe('action integration', () => {
         'remote\n',
         'Concurrent alternate remote change',
       );
-      execFileSync('git', [
-        '--git-dir',
-        f.remote,
-        'branch',
-        remoteBranch,
-        initial,
-      ]);
-      execFileSync('git', [
-        '--git-dir',
-        path.join(f.local, '.git'),
-        'remote',
-        'add',
-        'upstream',
-        f.remote,
-      ]);
-      execFileSync('git', [
-        '--git-dir',
-        f.remote,
-        'config',
-        'receive.advertisePushOptions',
-        'true',
-      ]);
+      git(['branch', remoteBranch, initial], f.remote);
+      git(['remote', 'add', 'upstream', f.remote], f.local);
+      git(['config', 'receive.advertisePushOptions', 'true'], f.remote);
       const attemptsPath = rejectFirstPush(f, [
         '  unset GIT_QUARANTINE_PATH GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES',
         `  git update-ref refs/heads/${remoteBranch} ${remoteHead}`,
@@ -591,28 +661,17 @@ describe('action integration', () => {
         'remote\n',
         'Remote change',
       );
-      execFileSync('git', [
-        '--git-dir',
-        path.join(f.local, '.git'),
-        'config',
-        'branch.autoSetupMerge',
-        'inherit',
-      ]);
+      git(['config', 'branch.autoSetupMerge', 'inherit'], f.local);
       if (narrowFetch) {
-        execFileSync('git', [
-          '--git-dir',
-          f.remote,
-          'branch',
-          'fetch-only',
-          gitRevParse(f.local, 'HEAD'),
-        ]);
-        execFileSync('git', [
-          '--git-dir',
-          path.join(f.local, '.git'),
-          'config',
-          'remote.origin.fetch',
-          '+refs/heads/fetch-only:refs/remotes/origin/fetch-only',
-        ]);
+        git(['branch', 'fetch-only', gitRevParse(f.local, 'HEAD')], f.remote);
+        git(
+          [
+            'config',
+            'remote.origin.fetch',
+            '+refs/heads/fetch-only:refs/remotes/origin/fetch-only',
+          ],
+          f.local,
+        );
       }
       writeFile(f.local, 'from-local.txt', 'local\n');
 
@@ -716,7 +775,7 @@ describe('action integration', () => {
       'remote\n',
       'Remote change',
     );
-    execFileSync('git', ['--git-dir', f.remote, 'branch', branch, remoteHead]);
+    git(['branch', branch, remoteHead], f.remote);
     expect(remoteHasRef(f.local, `refs/heads/${branch}`)).toBe(false);
     expect(remoteHasRef(f.local, `refs/remotes/origin/${branch}`)).toBe(false);
     writeFile(f.local, 'from-local.txt', 'local\n');

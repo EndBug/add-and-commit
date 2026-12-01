@@ -48,14 +48,14 @@ inputs:
     required: false
     default: ignore
   pull:
-    description: Whether to pull from the remote. true runs git pull with no extra args; false or omit skips pull; any other string is passed as git pull arguments. A newly created branch without an upstream skips implicit pulls; explicit targets are honored. Default push retries pull the destination branch on origin if it exists, honoring remote.origin.push mappings. See README for recognized implicit options and custom push behavior. By default, the action does not pull.
+    description: Whether to pull from the remote. true runs git pull with no extra args; false or omit skips pull; any other string is passed as git pull arguments. A newly created branch without an upstream skips implicit pulls; explicit targets are honored. For that new branch only, a default push retry with a recognized implicit pull uses the mapped destination branch on origin if it exists. See README for recognized implicit options and custom push behavior. By default, the action does not pull.
     required: false
   push:
     description: Whether to push the commit and, if any, its tags to the repo. It can also be used to set the git push arguments (more info in the README)
     required: false
     default: 'true'
   push_attempts:
-    description: Max times to try pushing. If pull is set, re-pulls between failed attempts (more info in the README)
+    description: Max times to try pushing. Repeats enabled pulls between attempts, subject to the new-branch rules in the README.
     required: false
     default: '1'
   remove:
