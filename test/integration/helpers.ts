@@ -40,7 +40,7 @@ function fixtureGitEnv(
   return env;
 }
 
-function git(
+export function git(
   args: string[],
   cwd: string,
   env: NodeJS.ProcessEnv = fixtureGitEnv(),

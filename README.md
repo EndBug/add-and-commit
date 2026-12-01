@@ -90,6 +90,7 @@ Add a step like this to your workflow:
     # Whether to pull from the remote. Set to true to run git pull with no extra
     # args, false (or omit) to skip, or a string for git pull arguments
     # (e.g. '--rebase --autostash').
+    # A new branch without an upstream skips implicit pulls (see below).
     # Default: ''
     pull: true
 
@@ -159,7 +160,7 @@ By default the action runs the following command: `git push origin ${new_branch 
 
 One way to use this is if you want to force push to a trusted/static branch name in your repo: set the `push` input to, for example, `origin yourBranch --force`. Do not build that string from untrusted refs such as `github.head_ref`.
 
-If multiple jobs may push to the same branch (for example a matrix), set `push_attempts` to try the push more than once. When `pull` is set (`true` for a default `git pull`, or a string such as `--rebase --autostash`), each failed attempt re-runs that pull before pushing again, so a commit that lost a race can catch up to the remote tip. Without `pull`, retries only re-run push. The default is `1` (no retries). A typical concurrent setup looks like:
+If multiple jobs may push to the same branch (for example a matrix), set `push_attempts` to try the push more than once. When `pull` is set (`true` for a default `git pull`, or a string such as `--rebase --autostash`), the action normally repeats that pull before the next push (see the new-branch exception below), so a commit that lost a race can catch up to the remote tip. Without `pull`, retries only re-run push. The default is `1` (no retries). A typical concurrent setup looks like:
 
 ```yaml
 with:
@@ -170,6 +171,12 @@ with:
 ### Creating a new branch
 
 If you want the action to commit in a new branch, you can use the `new_branch` input. This must be a valid git branch name (not raw git arguments): it cannot be empty, start with `-`, contain whitespace/control characters, or fail `git check-ref-format --branch` (for example `feature..name`, `name@{x}`, `name~1`, or a name ending with `.`).
+
+When the action creates a branch without an upstream, it skips `pull: true` and recognized options-only pulls, including `--rebase --autostash`. Existing branches (including ones discovered by `fetch`) and newly created branches that inherit an upstream still pull normally.
+
+An explicit pull target, such as `pull: '--rebase --autostash origin my-branch'`, is always honored, even when the local branch was just created. Other custom syntax is also passed unchanged to Git. Automatic skipping recognizes only `--rebase` (including `=false`, `=true`, `=merges`, `=interactive`), `--autostash`, `--ff`, their `--no-` forms, `--ff-only`, `--quiet`, `--verbose`, `-q`, `-v`, and `-r`. Git reports errors for other options or missing targets as usual.
+
+With `push: true`, a recognized implicit pull and multiple `push_attempts`, a newly created branch without an upstream checks its push destination on `origin` before each retry. For example, if `remote.origin.push` maps `refs/heads/topic` to `refs/heads/generated`, the retry pulls `generated`. If the destination branch is absent, the action retries the push without pulling. Lookup and merge failures still stop the action. For a custom `push` command or a destination outside `refs/heads/`, supply an explicit `pull` remote and branch if retries need to integrate remote changes.
 
 Please note that if the branch exists, the action will still try push to it, but it's possible that the push will be rejected by the remote as non-straightforward.
 
@@ -185,6 +192,7 @@ If you want to commit files "across different branches", here are two ways to do
 
 You can use the `tag` option to enter the arguments for a `git tag` command. In order for the action to isolate the tag name from the rest of the arguments, it should be the first word not preceded by an hyphen (e.g. `-a tag-name -m "some other stuff"` is ok).  
 You can also change the arguments of the push command for tags: every argument in the `tag_push` input will be appended to the `git push --tags` command.  
+If a retry changes the commit, a tag created for that commit follows the new HEAD. The action reapplies the original tag arguments, including annotation and signing options. An explicit commit ID stays pinned. With the default push, no `new_branch`, and configured `remote.origin.push` refspecs, tag retries require atomic push support so all mapped refs update together. If your custom `push` publishes both the branch and the tag, use Git's `--atomic` option so a rejected branch update also rejects the tag update.
 For more info on how git arguments are parsed, see [the "Git arguments" section](#git-arguments).
 
 ### Dry run
