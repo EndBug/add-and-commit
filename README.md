@@ -176,7 +176,7 @@ When the action creates a branch without an upstream, it skips `pull: true` and 
 
 An explicit pull target, such as `pull: '--rebase --autostash origin my-branch'`, is always honored, even when the local branch was just created. Other custom syntax is also passed unchanged to Git. Automatic skipping recognizes only `--rebase` (including `=false`, `=true`, `=merges`, `=interactive`), `--autostash`, `--ff`, their `--no-` forms, `--ff-only`, `--quiet`, `--verbose`, `-q`, `-v`, and `-r`. Git reports errors for other options or missing targets as usual.
 
-With `push: true`, pull enabled, and multiple `push_attempts`, a new branch without an upstream checks `origin` before each retry: if the destination branch is absent, it retries the push without pulling; if present, it pulls that branch using the configured pull options first. Lookup and merge failures still stop the action. For a custom `push` command, supply an explicit `pull` remote and branch if retries need to integrate remote changes; the action does not guess that command's destination.
+With `push: true`, pull enabled, and multiple `push_attempts`, a new branch without an upstream checks its push destination on `origin` before each retry. For example, if `remote.origin.push` maps `refs/heads/topic` to `refs/heads/generated`, the retry pulls `generated`. If the destination branch is absent, the action retries the push without pulling. Lookup and merge failures still stop the action. For a custom `push` command or a destination outside `refs/heads/`, supply an explicit `pull` remote and branch if retries need to integrate remote changes.
 
 Please note that if the branch exists, the action will still try push to it, but it's possible that the push will be rejected by the remote as non-straightforward.
 
@@ -192,6 +192,7 @@ If you want to commit files "across different branches", here are two ways to do
 
 You can use the `tag` option to enter the arguments for a `git tag` command. In order for the action to isolate the tag name from the rest of the arguments, it should be the first word not preceded by an hyphen (e.g. `-a tag-name -m "some other stuff"` is ok).  
 You can also change the arguments of the push command for tags: every argument in the `tag_push` input will be appended to the `git push --tags` command.  
+If a retry changes the commit, a tag created for that commit follows the new HEAD. The action reapplies the original tag arguments, including annotation and signing options. An explicit commit ID stays pinned. If your custom `push` publishes both the branch and the tag, use Git's `--atomic` option so a rejected branch update also rejects the tag update.
 For more info on how git arguments are parsed, see [the "Git arguments" section](#git-arguments).
 
 ### Dry run

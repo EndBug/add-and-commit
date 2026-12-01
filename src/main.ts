@@ -209,6 +209,20 @@ safeInfo(`Running in ${baseDir}`);
     setOutput('commit_long_sha', data.commit);
     setOutput('commit_sha', data.commit.substring(0, 7));
 
+    let pushOption: string | boolean;
+    try {
+      pushOption = getInput('push', true);
+    } catch {
+      pushOption = getInput('push');
+    }
+    const pushAttempts = pushOption
+      ? parsePushAttempts(getInput('push_attempts') || '1')
+      : 0;
+    const tagArgs = parseGitArgs(getInput('tag') || '');
+    const mayRetag =
+      tagArgs.length > 0 && Boolean(pullOption) && pushAttempts > 1;
+    let head = data.commit;
+    let retryTag: string | undefined;
     if (getInput('tag')) {
       safeInfo('> Tagging commit...');
 
@@ -217,27 +231,22 @@ safeInfo(`Running in ${baseDir}`);
           'Creating a tag without fetching the repo first could result in an error when pushing to GitHub. Refer to the action README for more info about this topic.',
         );
 
-      await git
-        .tag(parseGitArgs(getInput('tag') || ''), (err, data?) => {
-          if (data) setOutput('tagged', 'true');
-          return log(err, data);
-        })
-        .then(data => {
-          setOutput('tagged', 'true');
-          return log(null, data);
-        })
-        .catch(err => core.setFailed(err));
+      // Identify only the tag this invocation created or replaced at HEAD.
+      // Keep tagging before the push so custom atomic branch/tag pushes work.
+      const previousTags = mayRetag ? await tagsAtCommit(head) : undefined;
+      try {
+        log(null, await git.tag(tagArgs));
+        setOutput('tagged', 'true');
+        if (previousTags)
+          retryTag = (await tagsAtCommit(head)).find(
+            tag => !previousTags.includes(tag),
+          );
+      } catch (err) {
+        core.setFailed(err instanceof Error ? err : String(err));
+      }
     } else safeInfo('> No tag info provided.');
 
-    let pushOption: string | boolean;
-    try {
-      pushOption = getInput('push', true);
-    } catch {
-      pushOption = getInput('push');
-    }
     if (pushOption) {
-      const pushAttempts = parsePushAttempts(getInput('push_attempts') || '1');
-
       for (let attempt = 1; attempt <= pushAttempts; attempt++) {
         try {
           safeInfo(
@@ -245,7 +254,7 @@ safeInfo(`Running in ${baseDir}`);
               ? `> Pushing commit to repo (attempt ${attempt}/${pushAttempts})...`
               : '> Pushing commit to repo...',
           );
-          await pushCommit(pushOption);
+          await pushCommit(pushOption, mayRetag);
           break;
         } catch (err) {
           if (attempt === pushAttempts) throw err;
@@ -263,9 +272,21 @@ safeInfo(`Running in ${baseDir}`);
               retryFromOrigin: pushOption === true,
             });
             // Rebase rewrites the commit; refresh outputs from HEAD.
-            const head = (await git.revparse(['HEAD'])).trim();
+            const previousHead = head;
+            head = (await git.revparse(['HEAD'])).trim();
             setOutput('commit_long_sha', head);
             setOutput('commit_sha', head.substring(0, 7));
+            if (retryTag && head !== previousHead) {
+              if (!(await tagsAtCommit(previousHead)).includes(retryTag))
+                throw new Error('The local tag changed during the push retry.');
+              // Reapply the original target, annotation and signing options.
+              // An explicitly pinned target stays pinned.
+              await git.tag(['--force', ...tagArgs]);
+              const [ref] = retryTag.split(' ');
+              retryTag = (await tagsAtCommit(head)).find(tag =>
+                tag.startsWith(ref + ' '),
+              );
+            }
           }
         }
       }
@@ -403,6 +424,16 @@ async function logDryRunRemainingSteps() {
   } else safeInfo('> Would not push anything.');
 }
 
+async function tagsAtCommit(commit: string): Promise<string[]> {
+  const tags = await git.raw([
+    'for-each-ref',
+    '--points-at=' + commit,
+    '--format=%(refname) %(objectname)',
+    'refs/tags/',
+  ]);
+  return tags.trim().split('\n').filter(Boolean);
+}
+
 async function pullFromRemote(
   args: string[],
   options: {
@@ -419,13 +450,28 @@ async function pullFromRemote(
       `branch.${options.createdBranch}.merge`,
     );
     if (upstream.value === null) {
-      // Only the default push owns origin/<new_branch>. Custom push commands
+      // The default push explicitly selects origin. Custom push commands
       // need an explicit pull target; do not guess their remote or refspec.
       if (!options.retryFromOrigin) {
         safeInfo('> Skipping pull because the new branch has no upstream.');
         return;
       }
-      const remoteRef = `refs/heads/${options.createdBranch}`;
+      const localRef = `refs/heads/${options.createdBranch}`;
+      // A source-only push uses remote.origin.push to expand its destination.
+      // Ask Git for the remote ref, even if there is no local tracking ref.
+      const mappedRef = await git.raw([
+        '-c',
+        `branch.${options.createdBranch}.pushRemote=origin`,
+        'for-each-ref',
+        '--format=%(push:remoteref)',
+        '--',
+        localRef,
+      ]);
+      const remoteRef = mappedRef.trim() || localRef;
+      if (!remoteRef.startsWith('refs/heads/'))
+        throw new Error(
+          'Set an explicit pull target for a non-branch push destination.',
+        );
       const remoteBranch = await git.listRemote([
         '--heads',
         'origin',
@@ -466,29 +512,28 @@ async function pullFromRemote(
   }
 }
 
-async function pushCommit(pushOption: true | string) {
+async function pushCommit(pushOption: true | string, mayRetag: boolean) {
   if (pushOption === true) {
+    // With push.followTags enabled, Git can publish an annotated tag even when
+    // it rejects the branch. The separate tag push publishes it after success.
+    const options = ['--set-upstream'];
+    if (mayRetag) options.push('--no-follow-tags');
     const branch = getInput('new_branch');
     if (branch) {
-      core.debug(`Running: git push --set-upstream origin -- ${branch}`);
+      core.debug(`Running: git push ${options.join(' ')} origin -- ${branch}`);
       await git.raw(
-        ['push', '--set-upstream', 'origin', '--', branch],
+        ['push', ...options, 'origin', '--', branch],
         (err, data?) => {
           if (data) setOutput('pushed', 'true');
           return log(err, data);
         },
       );
     } else {
-      core.debug('Running: git push origin --set-upstream');
-      await git.push(
-        'origin',
-        undefined,
-        {'--set-upstream': null},
-        (err, data?) => {
-          if (data) setOutput('pushed', 'true');
-          return log(err, data);
-        },
-      );
+      core.debug(`Running: git push origin ${options.join(' ')}`);
+      await git.push('origin', undefined, options, (err, data?) => {
+        if (data) setOutput('pushed', 'true');
+        return log(err, data);
+      });
     }
   } else {
     core.debug(`Running: git push ${pushOption}`);

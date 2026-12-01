@@ -369,6 +369,123 @@ describe('action integration', () => {
       },
     );
 
+    function prepareDivergedBranch(f: Fixture, destination: string) {
+      const remoteHead = commitAndPushToRemote(
+        f,
+        'remote.txt',
+        'remote change\n',
+        'Remote change',
+      );
+      execFileSync('git', ['-C', f.remote, 'branch', destination, remoteHead]);
+      writeFile(f.local, 'local.txt', 'local change\n');
+      return remoteHead;
+    }
+
+    it.each(['true', '--atomic origin HEAD:topic refs/tags/release'])(
+      'pushes the annotated tag at the rebased commit with push: %s',
+      push => {
+        const f = fixture!;
+        const remoteHead = prepareDivergedBranch(f, 'topic');
+        if (push === 'true') {
+          execFileSync('git', [
+            '-C',
+            f.local,
+            'config',
+            'push.followTags',
+            'true',
+          ]);
+        } else {
+          // The explicit initial pull must see the original tip. Advance the
+          // branch when the first atomic push arrives, as a competing job would.
+          execFileSync('git', [
+            '-C',
+            f.remote,
+            'update-ref',
+            'refs/heads/topic',
+            gitRevParse(f.local, 'HEAD'),
+          ]);
+          rejectFirstPush(f, [
+            '  unset GIT_QUARANTINE_PATH GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES',
+            `  git update-ref refs/heads/topic ${remoteHead}`,
+          ]);
+        }
+        const result = runAction(f, {
+          new_branch: 'topic',
+          fetch: 'false',
+          pull:
+            push === 'true' ? '--rebase' : '--rebase --autostash origin topic',
+          push,
+          push_attempts: '2',
+          tag: '-a release -m "release after retry"',
+        });
+
+        expect(result.status).toBe(0);
+        expect(result.outputs.tag_pushed).toBe('true');
+        const tip = gitRevParse(f.remote, 'refs/heads/topic');
+        expect(tip).toBe(result.outputs.commit_long_sha);
+        expect(gitLog(f.remote, '%P', tip)).toBe(remoteHead);
+        expect(gitRevParse(f.remote, 'refs/tags/release^{}')).toBe(tip);
+        const annotation = execFileSync(
+          'git',
+          [
+            '-C',
+            f.remote,
+            'for-each-ref',
+            '--format=%(objecttype) %(subject)',
+            'refs/tags/release',
+          ],
+          {encoding: 'utf8'},
+        ).trim();
+        expect(annotation).toBe('tag release after retry');
+      },
+    );
+
+    it('keeps an explicitly targeted tag on its original commit after a retry', () => {
+      const f = fixture!;
+      const pinned = gitRevParse(f.local, 'HEAD');
+      const remoteHead = prepareDivergedBranch(f, 'topic');
+      const result = runAction(f, {
+        new_branch: 'topic',
+        fetch: 'false',
+        pull: '--rebase',
+        push_attempts: '2',
+        push: 'true',
+        tag: 'pinned ' + pinned,
+      });
+
+      expect(result.status).toBe(0);
+      expect(gitRevParse(f.remote, 'refs/tags/pinned')).toBe(pinned);
+      expect(gitLog(f.remote, '%P', 'refs/heads/topic')).toBe(remoteHead);
+    });
+
+    it('rebases the retry onto the configured push destination on origin', () => {
+      const f = fixture!;
+      const remoteHead = prepareDivergedBranch(f, 'generated');
+      const original = gitRevParse(f.local, 'HEAD');
+      execFileSync('git', ['-C', f.remote, 'branch', 'topic', original]);
+      execFileSync('git', [
+        '-C',
+        f.local,
+        'config',
+        'remote.origin.push',
+        'refs/heads/topic:refs/heads/generated',
+      ]);
+      const result = runAction(f, {
+        new_branch: 'topic',
+        fetch: 'false',
+        pull: '--rebase',
+        push: 'true',
+        push_attempts: '2',
+      });
+
+      expect(result.status).toBe(0);
+      expect(result.outputs.pushed).toBe('true');
+      const tip = gitRevParse(f.remote, 'refs/heads/generated');
+      expect(tip).toBe(result.outputs.commit_long_sha);
+      expect(gitLog(f.remote, '%P', tip)).toBe(remoteHead);
+      expect(gitRevParse(f.remote, 'refs/heads/topic')).toBe(original);
+    });
+
     it('preserves explicit alternate pull and push destinations across a retry', () => {
       const f = fixture!;
       const localBranch = 'integration-local-branch';
